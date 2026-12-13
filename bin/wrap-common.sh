@@ -7,6 +7,8 @@
 #   AGENT_ARGS       optional array of args always passed to the agent
 #   AGENT_KEEP_CAPS  optional, 1 = do not drop Linux capabilities
 #   AGENT_LAUNCHER   optional array, runs in place of the agent binary
+#   IMAGE            optional image tag (default claude-sandbox:latest)
+#   DOCKER_FILE      optional image recipe under $REPO_DIR (default Dockerfile)
 #   agent_setup      function: fills $SESSION_DIR and appends to run_args
 #   agent_finish     optional function, called as `agent_finish DIR PID` when
 #                    a session ends: saves what should outlive it to $SEED_DIR
@@ -34,7 +36,12 @@
 # Not passed in unless a wrapper adds it: ~/.config, AWS credentials, SSH
 # keys, Anthropic tokens. GitHub is the exception (see github-common.sh).
 
-IMAGE="${WRAPAGENT_IMAGE:-claude-sandbox:latest}"
+# A wrapper may preset IMAGE and DOCKER_FILE before sourcing this file. The
+# matching WRAPAGENT_ environment variables win over both, and --dockerfile
+# overrides the recipe for one launch. DOCKER_FILE is relative to $REPO_DIR
+# unless it is an absolute path; see ensure_image.
+IMAGE="${WRAPAGENT_IMAGE:-${IMAGE:-claude-sandbox:latest}}"
+DOCKER_FILE="${WRAPAGENT_DOCKERFILE:-${DOCKER_FILE:-Dockerfile}}"
 # `container build -t NAME` stores the image as docker.io/library/NAME, but
 # `container run NAME` prefers an image stored under the bare name, and one
 # built by an older `container` can still be lying around. Use the name the
@@ -60,6 +67,27 @@ die() { echo "wrap$AGENT: $*" >&2; exit 1; }
 
 # Is the launcher with this pid still running?
 pid_alive() { ps -p "$1" >/dev/null 2>&1; }
+
+# Extract the host's DNS server IPs so they can be passed to the container via
+# --dns flags. Apple Containers default to the IPv4 gateway as the DNS server,
+# which has no resolver and cannot resolve internal hostnames. We prefer
+# networksetup (user-configured DNS, e.g. corporate/VPN resolvers) and fall
+# back to scutil (which includes dynamically-discovered resolvers).
+get_host_dns() {
+  local service servers
+  service="$(networksetup -listnetworkserviceorder 2>/dev/null \
+    | grep '(Hardware)' -A1 | head -2 | tail -1 | cut -d'"' -f2)"
+  if [[ -n $service ]]; then
+    servers="$(networksetup -getdnsservers "$service" 2>/dev/null \
+      | grep -E '^[0-9.]' || true)"
+  fi
+  if [[ -z $servers ]]; then
+    servers="$(scutil --dns 2>/dev/null | grep 'nameserver\[[0-9]\]' \
+      | sed -E 's/.*nameserver\[[0-9]\] : ([0-9.]+).*/\1/' \
+      | grep -E '^[0-9.]' | sort -u || true)"
+  fi
+  echo "$servers"
+}
 
 # Host-side locks: a directory holding the owner's pid. A lock whose owner is
 # gone is taken over, so a crashed launcher never blocks the next one.
@@ -148,12 +176,20 @@ migrate_toolkit() {
   rm -f "$STATE_ROOT/toolkit.migrating"
 }
 
-# Every launch runs the image built from the current Dockerfile: it is rebuilt
-# when the Dockerfile changed since the last build (or on --rebuild). Running
-# sessions keep the image they started on.
+# Every launch runs the image built from the current recipe ($DOCKER_FILE): it
+# is rebuilt when that recipe changed since the last build (or on --rebuild).
+# Running sessions keep the image they started on.
 ensure_image() {
-  local force="$1" stamp="$STATE_ROOT/image.stamp" want
-  want="$(shasum -a 256 < "$REPO_DIR/Dockerfile" | cut -d' ' -f1) $(id -u):$(id -g) $IMAGE"
+  local force="$1" stamp lock want slug recipe="$DOCKER_FILE"
+  # A recipe name is relative to the launcher repo unless given as a path.
+  [[ $recipe = /* ]] || recipe="$REPO_DIR/$recipe"
+  [[ -f $recipe ]] || die "image recipe $recipe not found."
+  # One stamp and lock per image tag. With more than one recipe in the repo,
+  # a shared stamp would make each launch rebuild the other's image.
+  slug="${IMAGE##*/}"; slug="${slug//[\/:]/_}"
+  stamp="$STATE_ROOT/image-$slug.stamp"
+  lock="$STATE_ROOT/image-$slug.lock"
+  want="$(shasum -a 256 < "$recipe" | cut -d' ' -f1) $(id -u):$(id -g) $IMAGE"
   image_current() {
     [[ "$(cat "$stamp" 2>/dev/null || true)" == "$want" ]] \
       && container image inspect "$IMAGE" >/dev/null 2>&1
@@ -161,18 +197,18 @@ ensure_image() {
   if [[ $force -eq 0 ]] && image_current; then
     return 0
   fi
-  lock_acquire "$STATE_ROOT/image.lock"
+  lock_acquire "$lock"
   # Another launcher may have built it while this one waited.
   if [[ $force -eq 1 ]] || ! image_current; then
     container build \
       --build-arg USER_UID="$(id -u)" \
       --build-arg USER_GID="$(id -g)" \
       -t "$IMAGE" \
-      -f "$REPO_DIR/Dockerfile" \
+      -f "$recipe" \
       "$REPO_DIR" || { lock_release "$STATE_ROOT/image.lock"; die "image build failed."; }
     echo "$want" > "$stamp"
   fi
-  lock_release "$STATE_ROOT/image.lock"
+  lock_release "$lock"
 }
 
 # Run something with the toolkit mounted read-write and nothing else from the
@@ -188,6 +224,12 @@ toolkit_run() {
     --env GOPATH=/global/go
     --interactive
   )
+  # Inject host DNS so package managers (npm, etc.) can resolve internal hosts.
+  local dns
+  while IFS= read -r dns; do
+    [[ $dns =~ ^[0-9.]+$ ]] && args+=(--dns "$dns")
+  done < <(get_host_dns)
+  echo "DEBUG: toolkit_run DNS flags = ${args[*]}" >&2
   if [[ -t 0 && -t 1 ]]; then
     args+=(--tty)
   fi
@@ -236,6 +278,9 @@ wrap_main() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --rebuild) rebuild=1; shift ;;
+      --dockerfile)
+        [[ -n ${2:-} ]] || die "--dockerfile needs a recipe path."
+        DOCKER_FILE=$2; shift 2 ;;
       --shell)   shell=1; shift ;;
       --install) install=1; shift ;;
       --toolkit) toolkit=1; shift ;;
@@ -294,6 +339,15 @@ wrap_main() {
   if [[ ${AGENT_KEEP_CAPS:-0} != 1 ]]; then
     run_args+=(--cap-drop ALL)
   fi
+
+  # Inject the host's DNS servers so internal hostnames resolve inside the
+  # container (e.g. corporate/internal DNS like gh200-1.labs.cmgl.ca).
+  local dns
+  while IFS= read -r dns; do
+    [[ $dns =~ ^[0-9.]+$ ]] && run_args+=(--dns "$dns")
+  done < <(get_host_dns)
+  echo "DEBUG: host DNS = $(get_host_dns | tr '\n' ' ')" >&2
+  echo "DEBUG: --dns flags = ${run_args[*]}" >&2
 
   # GitHub: token + git config via env vars (see github-common.sh).
   GITHUB_ENABLED="${WRAPAGENT_GITHUB:-1}"
